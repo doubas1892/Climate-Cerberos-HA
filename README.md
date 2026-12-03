@@ -94,3 +94,6 @@ ON = all decisions are computed and shown on `climate.smart_<room>` (`would_do`,
   - `button.smart_<room>_reset_manual_offset`
   - `sensor.smart_<room>_learning_diagnostics`
 
+<a href="https://buymeacoffee.com/doubas" target="_blank">
+  <img src=".github/bmc-button.png" alt="Buy me a snack" height="45">
+</a>
