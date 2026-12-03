@@ -1,0 +1,14 @@
+{
+  "domain": "climate_cerberos",
+  "name": "Climate Cerberos",
+  "codeowners": ["@doubas1892"],
+  "config_flow": true,
+  "dependencies": [],
+  "after_dependencies": ["recorder", "weather", "daikin_onecta"],
+  "documentation": "https://github.com/doubas1892/climate_cerberos",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/doubas1892/climate_cerberos/issues",
+  "requirements": [],
+  "version": "1.0.2"
+}
