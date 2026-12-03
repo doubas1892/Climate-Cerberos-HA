@@ -94,5 +94,3 @@ ON = all decisions are computed and shown on `climate.smart_<room>` (`would_do`,
   - `button.smart_<room>_reset_manual_offset`
   - `sensor.smart_<room>_learning_diagnostics`
 
-
-```
