@@ -4,6 +4,7 @@ Budget-aware smart wrapper around existing Daikin `climate.*` entities (HACS `da
 It never talks to the Daikin cloud itself: it reads the climate entities and the gateway
 rate-limit sensor, and writes through the normal `climate.*` / `select.*` services.
 
+It's my first attempt, so it is very simple and there are lot of opportunities for improvement. I am no fragile being, please don’t hesitate to provide honest feedback... ;)
 
 <img width="512" height="512" alt="icon@2x" src="https://github.com/user-attachments/assets/78c9205c-44e5-4669-8330-ca3ff8760d9b" />
 
