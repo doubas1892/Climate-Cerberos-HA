@@ -11,6 +11,7 @@ from homeassistant.components.climate.const import PRESET_BOOST, PRESET_COMFORT,
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
 
 from . import const as K
 from .coordinator import SmartCoordinator
@@ -52,7 +53,7 @@ class SmartRoomClimate(CoordinatorEntity[SmartCoordinator], ClimateEntity):
         self._attr_device_info = DeviceInfo(
             identifiers={(K.DOMAIN, f"{eid}_{rid}")},
             name=f"Smart {self._room.name}",
-            manufacturer="Climate Cerberos",
+            manufacturer="Daikin Autopilot",
         )
 
     @property
@@ -73,8 +74,15 @@ class SmartRoomClimate(CoordinatorEntity[SmartCoordinator], ClimateEntity):
 
     @property
     def hvac_action(self) -> HVACAction | None:
+        """Estimated (setpoint vs. room, room temperature trend, unit sensor lift): the Daikin reports no hvac_action."""
         st = self.hass.states.get(self._room.g(K.CONF_CLIMATE_ENTITY))
-        return _ACTION.get(st.state, HVACAction.IDLE) if st else None
+        if st is None:
+            return None
+        if st.state == "heat":
+            return HVACAction.HEATING if self._room.demand else HVACAction.IDLE
+        if st.state == "cool":
+            return HVACAction.COOLING if self._room.demand else HVACAction.IDLE
+        return _ACTION.get(st.state, HVACAction.IDLE)
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -87,14 +95,25 @@ class SmartRoomClimate(CoordinatorEntity[SmartCoordinator], ClimateEntity):
             "unit_setpoint": d.unit_setpoint,
             "season": self.coordinator.season,
             "budget_mode": str(b.mode),
-            "bias": round(r.bias(self.hass, self.coordinator, d.effective_target or 22.0), 2),
+            "bias": round(r.bias(self.hass, self.coordinator, d.effective_target if d.effective_target is not None else 22.0), 2),
             "manual_shift": r.manual_shift,
             "night": r.night,
             "night_off": r.night_off,
             "extra_mode": r.extra_on,
             "window_blocked": r.window_blocked,
             "in_fallback": r.in_fallback,
-            "hold_until": r.hold_until.isoformat() if r.hold_until else None,
+            "hold_until": dt_util.as_local(r.hold_until).isoformat() if r.hold_until else None,
+            "compressor_estimated": r.demand,
+            "compressor_since": dt_util.as_local(r.demand_since).isoformat() if r.demand_since else None,
+            "compressor_starts_24h": r.starts_24h(dt_util.utcnow()),
+            "compressor_hold": r.comp_hold,
+            "compressor_evidence": r.demand_evidence,
+            "room_trend_c_per_h": round(r.trend, 2) if r.trend is not None else None,
+            "room_direction": {1: "rising", -1: "falling"}.get(r.trend_dir, "flat"),
+            "room_direction_since": dt_util.as_local(r.trend_dir_since).isoformat() if r.trend_dir_since else None,
+            "room_trend_vs_drift": round(r.trend_excess, 2) if r.trend_excess is not None else None,
+            "unit_sensor_lift": round(r.unit_lift, 1) if r.unit_lift is not None else None,
+            "verifying_external_change": r._suspect is not None,  # noqa: SLF001
             "writes": r.writes,
             "skipped_by_budget": r.skipped,
             "last_error": r.last_error,
@@ -126,7 +145,7 @@ class SmartRoomClimate(CoordinatorEntity[SmartCoordinator], ClimateEntity):
         await self._changed()
 
     async def async_set_temperature(self, **kwargs) -> None:
-        if (t := kwargs.get(ATTR_TEMPERATURE)) is not None and self._room.decision.effective_target:
+        if (t := kwargs.get(ATTR_TEMPERATURE)) is not None and self._room.decision.effective_target is not None:
             shift = self._room.manual_shift + (t - self._room.decision.effective_target)
             self._room.manual_shift = max(-4.0, min(4.0, round(shift * 2) / 2))
         await self._changed()

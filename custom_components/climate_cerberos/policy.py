@@ -55,11 +55,15 @@ def resolve_season(cfg: dict, outlook: Outlook, now: datetime, current: str,
         want = K.SEASON_COOL
     else:
         want = K.SEASON_OFF
-        # transitional period: let the indoor temperature decide
-        if indoor_min is not None and indoor_min <= cfg[K.CONF_AUTO_INDOOR_HEAT_BELOW] \
-                and outlook.avg_12h < cool_above:
+        # transitional period: let the indoor temperature decide.
+        # Hysteresis: the running season releases only when the room is clearly past the threshold,
+        # otherwise heating itself warms the room above it and the season flaps heat <-> off.
+        ind_margin = min(float(margin), 1.0)
+        ind_heat = cfg[K.CONF_AUTO_INDOOR_HEAT_BELOW] + (ind_margin if current == K.SEASON_HEAT else 0)
+        ind_cool = cfg[K.CONF_AUTO_INDOOR_COOL_ABOVE] - (ind_margin if current == K.SEASON_COOL else 0)
+        if indoor_min is not None and indoor_min <= ind_heat and outlook.avg_12h < cool_above:
             want = K.SEASON_HEAT
-        elif indoor_max is not None and indoor_max >= cfg[K.CONF_AUTO_INDOOR_COOL_ABOVE]:
+        elif indoor_max is not None and indoor_max >= ind_cool:
             want = K.SEASON_COOL
 
     if want != current and since is not None \

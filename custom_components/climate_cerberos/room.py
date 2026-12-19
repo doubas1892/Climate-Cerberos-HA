@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timedelta
+import math
+from collections import deque
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from homeassistant.const import (
@@ -29,7 +31,6 @@ from .policy import (
     night_off_active,
     night_settings,
 )
-
 from .pump_guard import ACTIVE_MODES
 
 if TYPE_CHECKING:
@@ -37,6 +38,30 @@ if TYPE_CHECKING:
 
 _LOGGER = logging.getLogger(__name__)
 _BAD = (STATE_UNAVAILABLE, STATE_UNKNOWN, None)
+# -- anti-churn tuning (the unit follows every setpoint step with a compressor start/stop) ------------
+_ABSENT_AFTER_MIN = 15    # presence must be "off" this long before the room counts as empty
+_PRESENT_AFTER_S = 60     # ... and "on" this long before it counts as occupied again
+_SOFT_RAMP_C_PER_H = 1.5  # max speed at which tariff / presence / solar / forecast shifts move the target
+_DYN_TAU_MIN = 20.0       # time constant of the low-pass on the room-error part of the heating bias
+_MIN_WRITE_DELTA = 0.5    # never rewrite the unit setpoint for less than this (except safety writes)
+_MIN_SETPOINT_INTERVAL_MIN = 15  # setpoint-only rewrites are spaced at least this far apart
+# Estimated compressor demand (no power sensor, no hvac_action): heat = setpoint above the unit's own sensor
+_DEMAND_ON_GAP = 0.5      # demand starts when (setpoint - ROOM temperature) >= this ...
+_COMP_MIN_ON_MIN = 20     # ... once started we do not take it away for this long (unless the room overshoots)
+_COMP_MIN_OFF_MIN = 15    # ... and once stopped we do not start it again for this long (unless the room is cold)
+_TREND_WINDOW_MIN = 20    # room-temperature trend (least squares) is fitted over this window ...
+_TREND_MIN_SPAN_MIN = 12  # ... and needs at least this much history
+_TREND_MIN_SAMPLES = 6
+_TURN_STEP = 0.1          # turning point: the (de-spiked) room temperature reverses by this much = new direction
+_DIR_STALE_MIN = 15       # a direction that has not moved any further for this long counts as "flat"
+_BAND_HYST = 0.5          # hysteresis band around the room target: heating below target-band .. until target+band
+_HIST_KEEP_MIN = 30       # persisted temperature history is reused after a restart if younger than this
+_TREND_SAMPLE_S = 30      # min spacing of trend samples (the tick is also fired by state events)
+_TREND_ON = 0.3           # degC/h beyond the passive drift = the room is really being heated / cooled
+_LIFT_ON = 1.0            # unit sensor this far above its idle offset to the room sensor = compressor blowing
+_LIFT_DEFAULT = {"heat": 1.5, "cool": 0.0}  # idle offset (unit sensor - room sensor) until learned
+_STALE_GRACE_MIN = 45     # Onecta refreshes ~every 30 min: older values may re-appear this long after a write
+_CONFIRM_S = 45  # a suspected external change must persist this long before a manual hold starts
 _CUT_HYST = 0.5  # same hysteresis as policy.cutoff_active(): the cut-off releases this far inside the limit
 
 
@@ -49,6 +74,19 @@ def _float(state: State | None) -> float | None:
         return None
 
 
+def _num(value) -> float | None:
+    try:
+        return None if value is None else float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
 class RoomController:
     def __init__(self, rid: str, conf: dict) -> None:
         self.id, self.conf, self.name = rid, K.migrate_room(conf), conf[K.CONF_NAME]
@@ -56,7 +94,30 @@ class RoomController:
         self.bias_run = self.bias_idle = 0.0
         self.n_run = self.n_idle = 0
         self.last_write: datetime | None = None
+        self.last_context_id: str | None = None
         self.expected: dict | None = None
+        self.settle_until: datetime | None = None  # until then the unit's reported state is not trusted (cloud lag)
+        self.prev_state: dict | None = None  # unit state right before our last write
+        self._recent: list[tuple[datetime, dict]] = []  # (time, unit state before each recent write): stale cloud echoes
+        self.demand: bool | None = None  # estimated compressor demand of this unit
+        self.demand_since: datetime | None = None
+        self.demand_events: deque[tuple[datetime, bool]] = deque(maxlen=200)
+        self.comp_hold: str | None = None  # why a setpoint change was held back by the compressor guard
+        self._room_hist: deque[tuple[datetime, float]] = deque(maxlen=120)  # (time, room temperature)
+        self.trend: float | None = None  # room temperature slope, degC/h
+        self.trend_dir: int = 0  # +1 room is moving up, -1 down, 0 flat/unknown (turning-point detector)
+        self.trend_dir_since: datetime | None = None
+        self._med: deque[float] = deque(maxlen=3)  # median-of-3 filter against one-sample spikes
+        self._zz_dir = 0
+        self._zz_ext: float | None = None
+        self._zz_since: datetime | None = None
+        self._zz_moved: datetime | None = None
+        self._zz_from: float | None = None  # the extreme (low when it turned up) right before the last turning point
+        self.trend_excess: float | None = None  # slope beyond passive drift, signed so that + = heating / cooling
+        self.unit_lift: float | None = None  # unit sensor above its idle offset to the room sensor (+ = compressor blowing)
+        self.demand_evidence: str | None = None
+        self._lift_base: dict[str, float] = {}  # learned idle offset (unit sensor - room sensor) per mode
+        self._suspect: datetime | None = None  # a suspected external change waiting for confirmation
         self.hold_until: datetime | None = None
         self.window_blocked = False
         self.cut = False
@@ -73,6 +134,12 @@ class RoomController:
         self.stop_kind: str | None = None  # why this tick's "off" decision was made, when the pump guard may postpone it
         self.pump_fb_sp: float | None = None  # setpoint of the pump-guard fallback while it keeps the unit running
         self.pump_near = False  # latched: room reached its target during the minimum run
+        self._pres_stable: bool | None = None  # debounced presence
+        self._pres_cand: bool | None = None
+        self._pres_cand_since: datetime | None = None
+        self._soft_applied: float | None = None  # soft (tariff/presence/solar/forecast) shift currently applied
+        self._soft_ts: datetime | None = None
+        self._dyn: dict[str, tuple[float, datetime]] = {}  # low-passed room-error bias, per target kind
         self.learner = AutopilotLearner()
         self._telemetry: list[TelemetryPoint] = []
         self._pending_pred: tuple[datetime, float] | None = None
@@ -97,6 +164,7 @@ class RoomController:
         lo: float,
         hi: float,
         step: float,
+        key: str = "sp",
     ) -> tuple[float, float]:
         """Compute a gentle Daikin target setpoint during heating so the room stays around target_room without overshooting and cycling the unit off."""
         raw_default = self.g(K.CONF_DEFAULT_BIAS)
@@ -108,9 +176,10 @@ class RoomController:
 
         room_error = target_room - room_temp
         if room_error > 0.3:
-            dynamic_adj = min(1.0, (room_error - 0.3) * 0.6)
+            raw_adj = min(1.0, (room_error - 0.3) * 0.6)
         else:
-            dynamic_adj = max(-1.5, (room_error - 0.3) * 0.8)
+            raw_adj = max(-1.5, (room_error - 0.3) * 0.8)
+        dynamic_adj = self._smooth_dyn(key, raw_adj)
 
         cold_adj = 0.0
         if outdoor_temp is not None and outdoor_temp < 10.0:
@@ -175,6 +244,255 @@ class RoomController:
             return any(st.state == STATE_ON for st in states)
         return c.present
 
+    def _present_debounced(self, hass: HomeAssistant, c: SmartCoordinator, now: datetime) -> bool | None:
+        """Presence with hysteresis in time: leaving needs 15 min of 'off', coming back only 1 min of 'on'."""
+        raw = self._present(hass, c)
+        if raw is None:
+            return self._pres_stable  # unusable sensors: keep the last stable value
+        if self._pres_stable is None:
+            self._pres_stable = self._pres_cand = raw
+            self._pres_cand_since = now
+            return raw
+        if raw != self._pres_cand:
+            self._pres_cand, self._pres_cand_since = raw, now
+        if raw != self._pres_stable and self._pres_cand_since is not None:
+            need = timedelta(seconds=_PRESENT_AFTER_S) if raw else timedelta(minutes=_ABSENT_AFTER_MIN)
+            if now - self._pres_cand_since >= need:
+                self._pres_stable = raw
+        return self._pres_stable
+
+    def _smooth_dyn(self, key: str, raw: float) -> float:
+        """First-order low-pass of the room-error bias: room noise must not move the unit setpoint."""
+        now = dt_util.utcnow()
+        prev = self._dyn.get(key)
+        if prev is None or now - prev[1] > timedelta(minutes=60):
+            self._dyn[key] = (raw, now)
+            return raw
+        val, ts = prev
+        dt_min = max(0.0, (now - ts).total_seconds() / 60.0)
+        val += (1.0 - math.exp(-dt_min / _DYN_TAU_MIN)) * (raw - val)
+        self._dyn[key] = (val, now)
+        return val
+
+    # -- estimated compressor state ----------------------------------------------------
+    def _slope(self, now_utc: datetime, window_min: float, min_span_min: float, min_samples: int) -> float | None:
+        """Least-squares slope of the room temperature in degC/h over the last `window_min` minutes."""
+        cutoff = now_utc - timedelta(minutes=window_min)
+        pts = [(t, v) for t, v in self._room_hist if t >= cutoff]
+        if len(pts) < min_samples:
+            return None
+        t0 = pts[0][0]
+        xs = [(t - t0).total_seconds() / 3600.0 for t, _ in pts]
+        if xs[-1] * 60.0 < min_span_min:
+            return None
+        mx, my = sum(xs) / len(xs), sum(v for _, v in pts) / len(pts)
+        den = sum((x - mx) ** 2 for x in xs)
+        if den <= 0:
+            return None
+        return sum((x - mx) * (v - my) for x, (_, v) in zip(xs, pts)) / den
+
+    def _zz_feed(self, value: float, ts: datetime) -> None:
+        """Turning-point detector: median-of-3 filter, then the direction flips when the room reverses by a step."""
+        self._med.append(value)
+        v = sorted(self._med)[len(self._med) // 2] if len(self._med) == 3 else value
+        if self._zz_ext is None:
+            self._zz_ext, self._zz_moved = v, ts
+            return
+        d, ext = self._zz_dir, self._zz_ext
+        if d >= 0 and v >= ext + _TURN_STEP - 1e-9 and (d == 0 or v > ext):
+            if d == 0:
+                self._zz_since, self._zz_from = ts, ext
+            self._zz_dir, self._zz_ext, self._zz_moved = 1, v, ts
+        elif d == 1 and v > ext:
+            self._zz_ext, self._zz_moved = v, ts
+        elif d == 1 and v <= ext - _TURN_STEP + 1e-9:
+            self._zz_from = ext
+            self._zz_dir, self._zz_ext, self._zz_since, self._zz_moved = -1, v, ts, ts
+        elif d == -1 and v < ext:
+            self._zz_ext, self._zz_moved = v, ts
+        elif d == -1 and v >= ext + _TURN_STEP - 1e-9:
+            self._zz_from = ext
+            self._zz_dir, self._zz_ext, self._zz_since, self._zz_moved = 1, v, ts, ts
+        elif d == 0 and v <= ext - _TURN_STEP + 1e-9:
+            self._zz_from = ext
+            self._zz_dir, self._zz_ext, self._zz_since, self._zz_moved = -1, v, ts, ts
+        elif d == 0:
+            self._zz_ext = min(ext, v) if v < ext else ext
+
+    def _direction(self, now_utc: datetime) -> int:
+        """+1 rising, -1 falling, 0 flat (the last move is older than _DIR_STALE_MIN)."""
+        if self._zz_dir == 0 or self._zz_moved is None:
+            return 0
+        if now_utc - self._zz_moved > timedelta(minutes=_DIR_STALE_MIN):
+            return 0
+        return self._zz_dir
+
+    def _sample_trend(self, hass: HomeAssistant, now_utc: datetime) -> tuple[float | None, int]:
+        """Record the room temperature; returns (slope over ~20 min in degC/h, current direction)."""
+        temp = self.room_temp(hass)
+        if temp is not None and (
+            not self._room_hist or (now_utc - self._room_hist[-1][0]).total_seconds() >= _TREND_SAMPLE_S
+        ):
+            self._room_hist.append((now_utc, temp))
+            self._zz_feed(temp, now_utc)
+        slow = self._slope(now_utc, _TREND_WINDOW_MIN, _TREND_MIN_SPAN_MIN, _TREND_MIN_SAMPLES)
+        return slow, self._direction(now_utc)
+
+    def update_demand(self, hass: HomeAssistant, now: datetime, c: SmartCoordinator | None = None) -> None:
+        """Estimate whether the compressor is working (the Daikin reports no hvac_action).
+
+        The unit's own sensor is NOT what its thermostat follows (it reads 2-5 degC above the room while
+        the unit keeps heating) and its setpoint carries a bias, so the estimate follows the ROOM against
+        the room target with a hysteresis band (heat; cooling is the mirror image):
+
+        * below the lower band (target - band) and the room turns upwards   -> heating,
+        * it stays heating while the room rises, until it reaches target + band or turns downwards,
+        * inside the band an idle unit stays idle, above the upper band it is idle.
+
+        "Turns upwards" is the room trend from the last minutes minus the passive drift (outdoor + sun,
+        learned): the room rises although it is cold / cloudy outside = something heats it. The unit
+        sensor jumping above its idle offset to the room sensor (unit lift) is a second, independent proof.
+        Without a known target the unit setpoint vs. the room is used instead.
+        """
+        now_utc = _as_utc(now)
+        slow, direction = self._sample_trend(hass, now_utc)
+        st = hass.states.get(self.g(K.CONF_CLIMATE_ENTITY))
+        if st is None or st.state in _BAD:
+            return
+        mode = st.state
+        if mode not in (K.SEASON_HEAT, K.SEASON_COOL):
+            self.trend, self.trend_excess, self.trend_dir = slow, None, direction
+            self.trend_dir_since = self._zz_since
+            self.unit_lift = None
+            self.demand_evidence = f"unit mode {mode}"
+            self._set_demand(False, now_utc)
+            return
+        s = 1.0 if mode == K.SEASON_HEAT else -1.0
+        room = self.room_temp(hass)
+        if room is None:
+            return
+        internal = _num(st.attributes.get("current_temperature"))
+        sp = _num(st.attributes.get(ATTR_TEMPERATURE))
+        target = self.decision.effective_target
+
+        drift = 0.0
+        if c is not None and not self.window_blocked:
+            try:
+                d = self.passive_drift_per_hour(hass, c)
+            except Exception:  # noqa: BLE001 - learner not ready: no drift correction
+                d = None
+            drift = max(-1.5, min(1.5, d)) if d is not None else 0.0
+        excess = s * (slow - drift) if slow is not None else None
+        base = self._lift_base.get(mode, _LIFT_DEFAULT[mode])
+        lift = s * ((internal - room) - base) if internal is not None else None
+        sp_gap = s * (sp - room) if sp is not None else None
+        deficit = s * (target - room) if target is not None else None  # > 0: room on the "needs more" side
+        self.trend, self.trend_excess, self.trend_dir = slow, excess, direction
+        self.trend_dir_since = self._zz_since
+        self.unit_lift = lift
+
+        on_lift = lift is not None and lift >= _LIFT_ON
+        sd = s * direction  # +1: the room moves towards "more heat" (heat: up, cool: down)
+        drift_explains = s * drift >= _TREND_ON  # sun / warm outdoors alone would make the room move this way
+        rising = (sd > 0 and (not drift_explains or on_lift or (excess is not None and excess >= _TREND_ON))) or (
+            excess is not None and excess >= _TREND_ON
+        )
+        falling = sd < 0 or (excess is not None and excess <= -_TREND_ON and sd == 0)
+        prev = bool(self.demand)
+
+        if rising and on_lift:
+            new, why = True, "room rises despite passive drift + unit sensor lift"
+        elif deficit is not None:
+            if deficit >= _BAND_HYST:  # below the lower band
+                if rising or on_lift:
+                    new, why = True, "beyond the start band and room turns the right way" if rising else "beyond the start band, unit sensor lifted"
+                elif falling:
+                    new, why = False, "beyond the start band, room still moving the wrong way"
+                elif sp_gap is not None and sp_gap >= _DEMAND_ON_GAP:
+                    new, why = True, "beyond the start band, setpoint requests it"
+                else:
+                    new, why = prev, "beyond the start band, no clear trend: state kept"
+            elif deficit <= -_BAND_HYST:  # above the upper band
+                new, why = False, "beyond the stop band (enough)"
+            elif sd > 0 and self._zz_from is not None and s * (target - self._zz_from) >= _BAND_HYST:
+                new, why = True, "turned the right way beyond the start band, running until the stop band"
+            elif prev:  # inside the band, was heating: until the upper band, unless the room turns down
+                if falling and not on_lift:
+                    new, why = False, "inside band, room turned the wrong way"
+                else:
+                    new, why = True, "inside band, running towards the stop band"
+            else:
+                new, why = False, "inside band, idle"
+        elif sp_gap is None:
+            new, why = prev, "no target and no setpoint known"
+        elif sp_gap >= _DEMAND_ON_GAP:
+            new, why = not (falling and not on_lift), "setpoint above room (no target known)"
+        elif sp_gap <= 0:
+            new, why = False, "setpoint reached (no target known)"
+        else:
+            new, why = prev, "inside hysteresis, state kept"
+
+        def f(v, fmt="+.2f"):
+            return "n/a" if v is None else format(v, fmt)
+
+        self.demand_evidence = (
+            f"{why} | deficit {f(deficit, '+.1f')} (band ±{_BAND_HYST:g}), room "
+            f"{'rising' if direction > 0 else 'falling' if direction < 0 else 'flat'}, trend {f(excess)} degC/h "
+            f"(net of drift), unit lift {f(lift, '+.1f')}"
+        )
+
+        # learn the idle offset of the unit sensor only while the compressor is surely idle and the room is calm
+        if (
+            not new
+            and self.demand is False
+            and self.demand_since is not None
+            and (now_utc - self.demand_since) >= timedelta(minutes=10)
+            and internal is not None
+            and excess is not None
+            and abs(excess) < 0.5
+        ):
+            raw = internal - room
+            self._lift_base[mode] = max(-1.0, min(4.0, base + 0.05 * (raw - base)))
+        self._set_demand(new, now_utc)
+
+    def _set_demand(self, new: bool, now_utc: datetime) -> None:
+        if new == self.demand:
+            return
+        if self.demand is not None:
+            self.demand_events.append((now_utc, new))
+        self.demand, self.demand_since = new, now_utc
+
+    def starts_24h(self, now: datetime) -> int:
+        cutoff = _as_utc(now) - timedelta(hours=24)
+        return sum(1 for ts, started in self.demand_events if started and ts >= cutoff)
+
+    def _compressor_guard(
+        self, st: State | None, now_utc: datetime, season: str, room_temp: float, target: float,
+        unit_sp: float, core_sp: float,
+    ) -> tuple[float, float, str | None]:
+        """Do not let a setpoint change start/stop the compressor right after it just stopped/started."""
+        self.comp_hold = None
+        if st is None or st.state != season or self.demand is None or self.demand_since is None:
+            return unit_sp, core_sp, None
+        cur_sp = _num(st.attributes.get(ATTR_TEMPERATURE))
+        if cur_sp is None:
+            return unit_sp, core_sp, None
+        s = 1.0 if season == K.SEASON_HEAT else -1.0
+        gap = s * (unit_sp - room_temp)  # same model as update_demand(): request = setpoint vs. the room
+        new = True if gap >= _DEMAND_ON_GAP else False if gap <= 0 else self.demand
+        if new == self.demand:
+            return unit_sp, core_sp, None
+        age = (now_utc - self.demand_since).total_seconds() / 60.0
+        err = s * (target - room_temp)  # > 0: room is on the "needs more" side of its target
+        if self.demand and age < _COMP_MIN_ON_MIN and err > -0.5:
+            msg = f"compressor guard: running {age:.0f}/{_COMP_MIN_ON_MIN} min, setpoint kept at {cur_sp:g}°C"
+        elif not self.demand and age < _COMP_MIN_OFF_MIN and err < 1.0:
+            msg = f"compressor guard: idle {age:.0f}/{_COMP_MIN_OFF_MIN} min, setpoint kept at {cur_sp:g}°C"
+        else:
+            return unit_sp, core_sp, None
+        self.comp_hold = msg
+        return cur_sp, cur_sp, msg
+
     def fallback_option(self, season: str) -> str | None:
         """Schedule option for an exhausted API budget: own one for heating and for cooling."""
         key = {K.SEASON_HEAT: K.CONF_FALLBACK_HEAT, K.SEASON_COOL: K.CONF_FALLBACK_COOL}.get(season)
@@ -193,11 +511,7 @@ class RoomController:
         return st.state if st is not None and st.state in (K.SEASON_HEAT, K.SEASON_COOL) else None
 
     def _stoppable(self, kind: str, decision: Decision) -> Decision:
-        """Mark an "off" decision that the pump guard may postpone.
-
-        Only comfort driven stops are marked (season, cut-off, night off). Window, boiler,
-        extra mode and a room switched off by the user always go through immediately.
-        """
+        """Mark an "off" decision that the pump guard may postpone."""
         self.stop_kind = kind
         return decision
 
@@ -250,11 +564,7 @@ class RoomController:
         return temp > float(self.g(K.CONF_MAX_TEMP))
 
     def pump_keep_running(self, c: SmartCoordinator, why: str) -> Decision | None:
-        """Replace an "off" decision by an aggressive fallback: unit stays on, setpoint moved away.
-
-        The fallback setpoint is computed once and then kept (no creeping), so it costs one
-        write; the normal write gating (hysteresis, interval, API budget) still applies.
-        """
+        """Replace an "off" decision by an aggressive fallback: unit stays on, setpoint moved away."""
         hass = c.hass
         st = hass.states.get(self.g(K.CONF_CLIMATE_ENTITY))
         mode = self.unit_mode(hass)
@@ -337,31 +647,140 @@ class RoomController:
             self.bias_idle += a * (diff - self.bias_idle) if self.n_idle else diff - self.bias_idle
             self.n_idle += 1
 
-    def check_external(self, new: State, now: datetime, cfg: dict) -> None:
-        """State differs from what we last wrote -> someone else changed it (remote/app)."""
+    def clear_suspect(self) -> None:
+        self._suspect = None
+
+    def _settle_td(self, cfg: dict) -> timedelta:
+        return timedelta(minutes=float(cfg.get(K.CONF_SETTLE_MIN, 10)))
+
+    def _mismatch(self, st: State, cfg: dict) -> bool:
+        """Does the unit differ from what we last set (beyond tolerance and its own clamping)?"""
+        exp = self.expected
+        if not exp or st.state in _BAD:
+            return False
+        exp_mode, exp_t = exp.get("mode"), exp.get("temp")
+        cur_t = _num(st.attributes.get(ATTR_TEMPERATURE))
+        tol = max(float(cfg.get(K.CONF_WRITE_HYST, 0.5)), 0.5) + 0.01
+        mode_mismatch = exp_mode is not None and st.state != exp_mode
+        temp_mismatch = exp_t is not None and cur_t is not None and abs(cur_t - exp_t) > tol
+        if temp_mismatch:
+            # the unit clamped our setpoint to its own range (it differs per mode): not a user action
+            lo, hi = _num(st.attributes.get("min_temp")), _num(st.attributes.get("max_temp"))
+            if (lo is not None and exp_t < lo and cur_t <= lo + 0.01) or (
+                hi is not None and exp_t > hi and cur_t >= hi - 0.01
+            ):
+                temp_mismatch = False
+        return mode_mismatch or temp_mismatch
+
+    def _is_stale_echo(self, st: State, now_utc: datetime, cfg: dict) -> bool:
+        """The cloud reports a state from BEFORE one of our recent writes (slow Onecta refresh)."""
+        grace = max(self._settle_td(cfg) * 3, timedelta(minutes=_STALE_GRACE_MIN))
+        cur_t = _num(st.attributes.get(ATTR_TEMPERATURE))
+        for ts, prev in self._recent:
+            if now_utc - ts > grace:
+                continue
+            pt = prev.get("temp")
+            same_temp = (pt is None and cur_t is None) or (
+                pt is not None and cur_t is not None and abs(cur_t - pt) < 0.01
+            )
+            if st.state == prev.get("mode") and same_temp:
+                return True
+        return False
+
+    def check_external(
+        self,
+        new: State,
+        now: datetime,
+        cfg: dict,
+        old_state: State | None = None,
+        context_id: str | None = None,
+    ) -> None:
+        """State differs from what we last wrote -> *suspect* an external change.
+
+        Nothing is held yet: the suspicion is confirmed by confirm_external() on a later tick
+        (the unit must still differ), which filters out transient cloud glitches.
+        """
         if self.expected is None or self.last_write is None or self.in_fallback:
             return
-        if now - self.last_write < timedelta(minutes=cfg[K.CONF_SETTLE_MIN]) or new.state in _BAD:
+        if new.state in _BAD:
             return
-        exp_t = self.expected.get("temp")
-        try:
-            cur_t = float(new.attributes.get(ATTR_TEMPERATURE))
-        except (TypeError, ValueError):
-            cur_t = None
-        tol = max(cfg[K.CONF_WRITE_HYST], 0.5) + 0.01
-        if new.state != self.expected["mode"] or (
-            exp_t is not None and cur_t is not None and abs(cur_t - exp_t) > tol
-        ):
-            self.hold_until = now + timedelta(minutes=cfg[K.CONF_HOLD_MIN])
+
+        # 1. Our own echoed service call (context is armed BEFORE the call, see async_apply)
+        if context_id and self.last_context_id and context_id == self.last_context_id:
+            return
+
+        now_utc = _as_utc(now)
+        settle = self._settle_td(cfg)
+
+        # 2. Recovery from unavailable/unknown: full settle period for the cloud to sync attributes
+        if old_state is not None and old_state.state in _BAD:
+            base = _as_utc(self.settle_until) if self.settle_until else now_utc
+            self.settle_until = max(base, now_utc + settle)
+            self._suspect = None
+            _LOGGER.debug("%s: recovery %s -> %s, trusting no state until %s", self.name,
+                          old_state.state, new.state, dt_util.as_local(self.settle_until).isoformat())
+            return
+
+        # 3. Still inside the settle window after our write / recovery
+        if self.settle_until and now_utc < _as_utc(self.settle_until):
+            return
+
+        # 4. Stale update older than our last write
+        upd_utc = _as_utc(new.last_updated)
+        if upd_utc is not None and upd_utc <= _as_utc(self.last_write):
+            return
+
+        if not self._mismatch(new, cfg):
+            self._suspect = None  # back to what we expect
+            return
+
+        # 5. The state from before our write came back (late cloud refresh), not a user change
+        if self._is_stale_echo(new, now_utc, cfg):
+            _LOGGER.debug("%s: ignoring stale cloud state (equals pre-write state)", self.name)
+            return
+
+        if self._suspect is None:
+            self._suspect = now_utc
+            _LOGGER.debug("%s: suspected external change (mode=%s temp=%s, expected=%s), verifying",
+                          self.name, new.state, new.attributes.get(ATTR_TEMPERATURE), self.expected)
+
+    def confirm_external(self, hass: HomeAssistant, now: datetime, cfg: dict) -> None:
+        """Called every tick: turn a suspicion into a manual hold only if it persists."""
+        if self._suspect is None:
+            return
+        now_utc = _as_utc(now)
+        if self.expected is None or self.in_fallback:
+            self._suspect = None
+            return
+        age = now_utc - self._suspect
+        st = hass.states.get(self.g(K.CONF_CLIMATE_ENTITY))
+        if st is None or st.state in _BAD:
+            if age > timedelta(minutes=5):
+                self._suspect = None
+            return
+        if age < timedelta(seconds=_CONFIRM_S):
+            return
+        if self.settle_until and now_utc < _as_utc(self.settle_until):
+            self._suspect = None
+            return
+        if self._mismatch(st, cfg):
+            hold_min = float(cfg.get(K.CONF_HOLD_MIN, 60))
+            self.hold_until = now_utc + timedelta(minutes=hold_min)
+            _LOGGER.info(
+                "%s: external change confirmed (mode %s, temp %s, expected %s), holding until %s",
+                self.name, st.state, st.attributes.get(ATTR_TEMPERATURE), self.expected,
+                dt_util.as_local(self.hold_until).isoformat(),
+            )
             self.expected = None
-            _LOGGER.info("%s: external change detected, holding until %s", self.name, self.hold_until)
+        self._suspect = None
 
     # -- decision ---------------------------------------------------------------
     def evaluate(self, c: SmartCoordinator, now: datetime) -> Decision:
         cfg, hass = c.cfg, c.hass
         P = K.Priority
         self.stop_kind = None
-        local_t = dt_util.as_local(now).time()
+        now_utc = _as_utc(now)
+        local_t = dt_util.as_local(now_utc).time()
         self.night_cfg = night_settings(cfg, self.conf)
         self.night = False
         if self.night_cfg:
@@ -373,10 +792,12 @@ class RoomController:
 
         if not self.enabled:
             return Decision("off", priority=P.USER, reasons=["smart control off"])
-        if self.hold_until and now < self.hold_until:
+        if self._suspect is not None:
+            return Decision("hold", reasons=["verifying a possible external change"])
+        if self.hold_until and now_utc < _as_utc(self.hold_until):
             return Decision("hold", reasons=[f"manual hold until {dt_util.as_local(self.hold_until):%H:%M}"])
 
-        self._update_windows(hass, now, cfg)
+        self._update_windows(hass, now_utc, cfg)
         if self.window_blocked:
             return Decision(cfg[K.CONF_WINDOW_ACTION], priority=P.SAFETY, reasons=["window open"])
 
@@ -384,7 +805,7 @@ class RoomController:
         if season == K.SEASON_OFF:
             return self._stoppable("season", Decision("off", priority=P.COMFORT, reasons=["season: off"]))
         if season == K.SEASON_COOL and boiler_blocks(
-            cfg, self.conf, dt_util.as_local(now).time(), c.boiler_trigger_on
+            cfg, self.conf, local_t, c.boiler_trigger_on
         ):
             return Decision(cfg[K.CONF_BOILER_ACTION], priority=P.SAFETY, reasons=["boiler has the heat pump"])
 
@@ -402,13 +823,13 @@ class RoomController:
         extra_offset = 0.0
         if self.extra_on:
             if self.g(K.CONF_MODIFIER_ACTION) == K.MOD_OFF:
-                return Decision("off", priority=P.COMFORT, reasons=["extra mode on: unit off"])
+                return self._stoppable("modifier", Decision("off", priority=P.COMFORT, reasons=["extra mode on: unit off"]))
             extra_offset = float(
                 self.g(K.CONF_MODIFIER_COOL if season == K.SEASON_COOL else K.CONF_MODIFIER_HEAT) or 0.0
             )
 
         prio_mode = self.g(K.CONF_MODE_PRIORITY) or K.MODE_PRIO_EXTRA_NIGHT_PRESENCE
-        present_val = self._present(hass, c)
+        present_val = self._present_debounced(hass, c, now_utc)
         eff_present = present_val
         eff_night = self.night
         eff_extra = self.extra_on
@@ -446,6 +867,25 @@ class RoomController:
             night_cfg=self.night_cfg,
         )
 
+        # Soft shifts (tariff, presence, solar, forecast) move the target at a limited speed: a 2 degC
+        # tariff step or a flapping presence sensor must not translate into compressor start/stop.
+        soft = res.setpoint - res.core
+        if (
+            self._soft_applied is None
+            or self._soft_ts is None
+            or now_utc - self._soft_ts > timedelta(hours=1)
+        ):
+            self._soft_applied = soft
+        else:
+            max_step = _SOFT_RAMP_C_PER_H * (now_utc - self._soft_ts).total_seconds() / 3600.0
+            self._soft_applied += max(-max_step, min(max_step, soft - self._soft_applied))
+        self._soft_ts = now_utc
+        if abs(self._soft_applied - soft) > 0.01:
+            res.setpoint = max(
+                float(self.g(K.CONF_MIN_TEMP)), min(float(self.g(K.CONF_MAX_TEMP)), res.core + self._soft_applied)
+            )
+            res.reasons.append(f"soft shifts ramping {self._soft_applied:+.1f} -> {soft:+.1f}")
+
         # Safety / kill-switch check includes extra_mode offset so hard room limits always win
         effective_eval_temp = temp + (extra_offset if eff_extra else 0.0)
         if cutoff_active(season, effective_eval_temp, self.conf, self.cut):
@@ -477,7 +917,7 @@ class RoomController:
                 res.setpoint, temp, outdoor_temp, c.cloudiness, c.sun_elevation, lo, hi, step
             )
             core_unit_sp, _ = self.compute_unit_setpoint_heat(
-                res.core, temp, outdoor_temp, c.cloudiness, c.sun_elevation, lo, hi, step
+                res.core, temp, outdoor_temp, c.cloudiness, c.sun_elevation, lo, hi, step, "core"
             )
         else:
             bias = self.bias(hass, c, res.setpoint)
@@ -485,11 +925,16 @@ class RoomController:
             core_unit_sp = max(lo, min(hi, round((res.core + bias) / step) * step))
 
         reasons = res.reasons + [f"bias {bias:+.1f}"]
-        shift = self._pump_fallback_shift(c, now, season, temp, res.setpoint)
+        shift = self._pump_fallback_shift(c, now_utc, season, temp, res.setpoint)
         if shift:  # minimum pump run + target reached: move the unit setpoint away, keep the pump running
             unit_sp = self._clamp_sp(unit_sp + shift, lo, hi, step)
             core_unit_sp = self._clamp_sp(core_unit_sp + shift, lo, hi, step)
-            reasons.append(f"pump guard: min run {c.pump_guard.minutes_left(now):.0f} min left, fallback {shift:+g}°C")
+            reasons.append(f"pump guard: min run {c.pump_guard.minutes_left(now_utc):.0f} min left, fallback {shift:+g}°C")
+        unit_sp, core_unit_sp, hold_msg = self._compressor_guard(
+            st, now_utc, season, temp, res.setpoint, unit_sp, core_unit_sp
+        )
+        if hold_msg:
+            reasons.append(hold_msg)
         return Decision(season, unit_sp, res.setpoint, core_unit_sp, P.COMFORT, reasons)
 
     # -- actuation ---------------------------------------------------------------
@@ -503,6 +948,8 @@ class RoomController:
             return
         active = d.hvac_mode in (K.SEASON_COOL, K.SEASON_HEAT)
         hyst = c.cfg[K.CONF_WRITE_HYST] * c.budget.hysteresis_factor
+        if d.priority != P.SAFETY:
+            hyst = max(hyst, _MIN_WRITE_DELTA)  # no setpoint churn: every step is a compressor start/stop
         try:
             cur_t = float(st.attributes.get(ATTR_TEMPERATURE))
         except (TypeError, ValueError):
@@ -512,7 +959,8 @@ class RoomController:
         temp_diff = active and (cur_t is None or abs(cur_t - d.unit_setpoint) >= hyst)
         if not mode_diff and not temp_diff:
             self.would_do = None
-            if not c.dry_run:
+            settling = self.settle_until is not None and _as_utc(now) < _as_utc(self.settle_until)
+            if not c.dry_run and not settling:  # never adopt a possibly stale cloud value as "expected"
                 self.expected = {"mode": d.hvac_mode, "temp": cur_t if active else None}
             return
 
@@ -521,6 +969,8 @@ class RoomController:
             prio = P.OPTIMIZE  # only soft shifts (tariff/forecast/lux) want the change
 
         min_gap = timedelta(minutes=c.cfg[K.CONF_MIN_INTERVAL]) * c.budget.interval_factor
+        if not mode_diff:
+            min_gap = max(min_gap, timedelta(minutes=_MIN_SETPOINT_INTERVAL_MIN))
         if prio > P.SAFETY and self.last_write and now - self.last_write < min_gap:
             return
         if not c.budget.can_write(prio, now):
@@ -535,21 +985,47 @@ class RoomController:
             return
 
         self.would_do = None
+        new_expected = {"mode": d.hvac_mode, "temp": d.unit_setpoint if active else None}
+        prev_state = {"mode": st.state, "temp": cur_t}
+        saved = (self.last_write, self.last_context_id, self.expected, self.settle_until, self.prev_state)
+        saved_recent = list(self._recent)
+        settle = self._settle_td(c.cfg)
+
+        def _arm(ctx_id: str) -> None:
+            # armed BEFORE the service call: the state-changed event fires while it is still awaited,
+            # so own context / expected values / settle window have to be in place by then
+            started = dt_util.utcnow()
+            self.last_context_id = ctx_id
+            self.last_write = started
+            self.settle_until = started + settle
+            self.prev_state = prev_state
+            self._recent = [(ts, p) for ts, p in self._recent if started - ts < timedelta(hours=2)][-8:]
+            self._recent.append((started, prev_state))
+            self.expected = new_expected
+            self._suspect = None
+
         try:
             if active:
                 data = {ATTR_ENTITY_ID: ent, ATTR_TEMPERATURE: d.unit_setpoint}
                 if mode_diff:
                     data["hvac_mode"] = d.hvac_mode
-                await c.async_write("climate", "set_temperature", data, 2.0 if mode_diff else 1.0)
+                await c.async_write("climate", "set_temperature", data, 2.0 if mode_diff else 1.0, before=_arm)
             else:
-                await c.async_write("climate", "set_hvac_mode", {ATTR_ENTITY_ID: ent, "hvac_mode": d.hvac_mode}, 1.0)
+                await c.async_write(
+                    "climate", "set_hvac_mode", {ATTR_ENTITY_ID: ent, "hvac_mode": d.hvac_mode}, 1.0, before=_arm
+                )
         except HomeAssistantError as err:
+            (self.last_write, self.last_context_id, self.expected, self.settle_until, self.prev_state) = saved
+            self._recent = saved_recent
             self.last_error = str(err)
             _LOGGER.warning("%s: write failed: %s", self.name, err)
             return
 
-        self.last_write, self.writes, self.last_error = now, self.writes + 1, None
-        self.expected = {"mode": d.hvac_mode, "temp": d.unit_setpoint if active else None}
+        done = dt_util.utcnow()  # the call may have waited long (Onecta): settle counts from its completion
+        self.last_write = _as_utc(done)
+        self.settle_until = done + settle
+        self.writes += 1
+        self.last_error = None
 
     # -- persistence -----------------------------------------------------------------
     def _outdoor_and_solar(self, hass: HomeAssistant, c: SmartCoordinator) -> tuple[float | None, float]:
@@ -648,6 +1124,12 @@ class RoomController:
             "bias_idle": self.bias_idle,
             "n_run": self.n_run,
             "n_idle": self.n_idle,
+            "hold_until": _as_utc(self.hold_until).isoformat() if self.hold_until else None,
+            "last_write": _as_utc(self.last_write).isoformat() if self.last_write else None,
+            "cut": self.cut,
+            "night_off": self.night_off,
+            "lift_base": dict(self._lift_base),
+            "room_hist": [[_as_utc(t).isoformat(), v] for t, v in list(self._room_hist)[-60:]],
             "learner": self.learner.state.to_dict(),
         }
 
@@ -657,5 +1139,29 @@ class RoomController:
         self.manual_shift = d.get("manual_shift", 0.0)
         self.bias_run, self.bias_idle = d.get("bias_run", 0.0), d.get("bias_idle", 0.0)
         self.n_run, self.n_idle = d.get("n_run", 0), d.get("n_idle", 0)
+        if d.get("hold_until"):
+            try:
+                self.hold_until = _as_utc(datetime.fromisoformat(d["hold_until"]))
+            except ValueError:
+                self.hold_until = None
+        self.cut = bool(d.get("cut", False))
+        self.night_off = bool(d.get("night_off", False))
+        if isinstance(d.get("room_hist"), list):  # a restart / reload must not blind the trend for 20 minutes
+            keep_from = dt_util.utcnow() - timedelta(minutes=_HIST_KEEP_MIN)
+            for item in d["room_hist"]:
+                try:
+                    ts, val = _as_utc(datetime.fromisoformat(item[0])), float(item[1])
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if ts >= keep_from:
+                    self._room_hist.append((ts, val))
+                    self._zz_feed(val, ts)
+        if isinstance(d.get("lift_base"), dict):
+            self._lift_base = {k: float(v) for k, v in d["lift_base"].items() if k in _LIFT_DEFAULT and _num(v) is not None}
+        if d.get("last_write"):
+            try:
+                self.last_write = _as_utc(datetime.fromisoformat(d["last_write"]))
+            except ValueError:
+                self.last_write = None
         if isinstance(d.get("learner"), dict):
             self.learner.state = LearnerState.from_dict(d["learner"])

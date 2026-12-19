@@ -24,8 +24,8 @@ class ObserveOnlySwitch(CoordinatorEntity[SmartCoordinator], SwitchEntity):
         super().__init__(coordinator)
         eid = coordinator.entry.entry_id
         self._attr_unique_id = f"{eid}_dry_run"
-        self._attr_device_info = DeviceInfo(identifiers={(K.DOMAIN, eid)}, name="Climate Cerberos",
-                                            manufacturer="Climate Cerberos")
+        self._attr_device_info = DeviceInfo(identifiers={(K.DOMAIN, eid)}, name="Daikin Autopilot",
+                                            manufacturer="Daikin Autopilot")
 
     @property
     def is_on(self) -> bool:

@@ -4,12 +4,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from functools import partial
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import STATE_ON, STATE_UNAVAILABLE, STATE_UNKNOWN
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Context, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.helpers.storage import Store
@@ -61,6 +62,7 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
         if (data := await self._store.async_load()):
             self.dry_run = bool(data.get("dry_run", self.dry_run))
             self.budget.load(data.get("budget", {}))
+            self.budget.update_config(self.cfg)
             self.pump_guard.load(data.get("pump_guard"))
             for rid, rd in data.get("rooms", {}).items():
                 if rid in self.rooms:
@@ -104,6 +106,9 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
             return
         room.manual_shift = 0.0
         room.hold_until = None
+        room.expected = None
+        room.clear_suspect()
+        _LOGGER.info("%s: manual shift and hold reset by user", room.name)
         await self._store.async_save(self._dump())
         self.async_update_listeners()
         await self.async_request_refresh()
@@ -173,7 +178,7 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
         samples = []
         for s in res.get(gw, []):
             try:
-                samples.append((s.last_changed, float(s.state)))
+                samples.append((dt_util.as_utc(s.last_changed), float(s.state)))
             except ValueError:
                 continue
         self.budget.learn_from_states(samples)
@@ -181,7 +186,10 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
     # -- events -----------------------------------------------------------------
     @callback
     def _state_changed(self, event) -> None:
-        eid, new = event.data["entity_id"], event.data["new_state"]
+        eid = event.data["entity_id"]
+        old = event.data.get("old_state")
+        new = event.data["new_state"]
+        ctx_id = event.context.id if event.context else None
         now = dt_util.utcnow()
         if eid == self.cfg.get(K.CONF_GATEWAY_ENTITY) and new and new.state not in _BAD:
             try:
@@ -204,7 +212,8 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
 
         for room in self.rooms.values():
             if new and eid == room.g(K.CONF_CLIMATE_ENTITY):
-                room.check_external(new, now, self.cfg)
+                if not self.dry_run:
+                    room.check_external(new, now, self.cfg, old_state=old, context_id=ctx_id)
                 triggered_urgent = True
             elif eid in (
                 *room.g(K.CONF_WINDOW_ENTITIES),
@@ -219,6 +228,7 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
 
     # -- main tick (no network I/O except forecast + budgeted writes) ---------------
     async def _async_update_data(self) -> None:
+        started = time.monotonic()
         now = dt_util.utcnow()
         await self._refresh_forecast(now)
         self._read_inputs()
@@ -227,6 +237,8 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
         await self._handle_fallback()
         self._observe_pump(now)
         for room in self.rooms.values():
+            room.update_demand(self.hass, now, self)  # estimated compressor state (request + trend + unit lift)
+            room.confirm_external(self.hass, now, self.cfg)  # debounce of suspected manual changes
             room.learn_bias(self.hass, now)
             room.record_telemetry(self.hass, self, now)
             room.decision = room.evaluate(self, now)
@@ -236,6 +248,14 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
         if now - self._last_save > timedelta(minutes=10):
             self._last_save = now
             await self._store.async_save(self._dump())
+        elapsed = time.monotonic() - started
+        if elapsed > 10.0:
+            _LOGGER.warning(
+                "Slow coordinator update tick: %.3fs (season=%s, rooms=%d)",
+                elapsed,
+                self.season,
+                len(self.rooms),
+            )
 
     # -- pump guard (anti short-cycling of the shared outdoor unit) -------------------
     def _observe_pump(self, now: datetime) -> None:
@@ -312,7 +332,9 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
 
         keep: list[tuple[RoomController, str]] = []
         if g.run_locked(now):  # one unit must keep running: the room with most headroom
-            best = max(stoppers, key=lambda r: r.pump_headroom(hass, mode_of(r)))
+            # sticky: a room that is already being kept running stays the one (no flip-flopping between rooms)
+            sticky = [r for r in stoppers if r.pump_fb_sp is not None]
+            best = sticky[0] if sticky else max(stoppers, key=lambda r: r.pump_headroom(hass, mode_of(r)))
             keep.append((best, f"minimum run, {g.minutes_left(now):.0f} min left"))
         else:
             labels = {
@@ -326,6 +348,12 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
                 )
                 if not ok:
                     keep.append((r, labels.get(why, why)))
+
+        if len(keep) > 1:
+            # evaluate_stop() re-arms the lock as a side effect, so every room after the first "repeat"
+            # would otherwise report "minimum run" and be kept too. One running unit is enough.
+            pool = [k for k in keep if k[0].pump_fb_sp is not None] or keep
+            keep = [max(pool, key=lambda k: k[0].pump_headroom(hass, mode_of(k[0])))]
 
         kept: set[str] = set()
         for r, why in keep:
@@ -428,12 +456,28 @@ class SmartCoordinator(DataUpdateCoordinator[None]):
         except HomeAssistantError as err:
             _LOGGER.warning("Schedule change failed (%s): %s", entity, err)
 
-    async def async_write(self, domain: str, service: str, data: dict, cost: float = 1.0) -> None:
-        """The single shared write queue: serialised, spaced, counted."""
+    async def async_write(
+        self,
+        domain: str,
+        service: str,
+        data: dict,
+        cost: float = 1.0,
+        before: Callable[[str], None] | None = None,
+    ) -> str:
+        """The single shared write queue: serialised, spaced, counted. Returns Context.id.
+
+        `before(context_id)` runs right before the service call, so the caller can arm its
+        "expected state / own context" bookkeeping BEFORE the entity reports the new state.
+        (The state-changed event fires while the call is still awaited.)
+        """
         async with self._write_lock:
             wait = self.cfg[K.CONF_WRITE_GAP] - (time.monotonic() - self._last_write_mono)
             if wait > 0:
                 await asyncio.sleep(wait)
-            await self.hass.services.async_call(domain, service, data, blocking=True)
+            ctx = Context()
+            if before is not None:
+                before(ctx.id)
+            await self.hass.services.async_call(domain, service, data, blocking=True, context=ctx)
             self._last_write_mono = time.monotonic()
             self.budget.note_write(cost, dt_util.utcnow())
+            return ctx.id

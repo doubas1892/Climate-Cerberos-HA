@@ -7,7 +7,7 @@ We never poll ourselves; we only budget *writes* (PATCHes).
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timedelta, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from enum import StrEnum
 
 from . import const as K
@@ -26,7 +26,6 @@ class BudgetManager:
 
     def __init__(self, cfg: dict, tz: tzinfo | None = None) -> None:
         self.tz = tz
-        self.update_config(cfg)
         self.limit: float = float(cfg[K.CONF_DAILY_LIMIT])
         self.remaining: float | None = None
         self.last_reset: datetime | None = None
@@ -39,12 +38,18 @@ class BudgetManager:
         self._external_used = 0.0
         self._pending: list[list] = []      # [ts, remaining cost]
         self._write_times: deque[datetime] = deque(maxlen=60)
+        self.update_config(cfg)
 
     def update_config(self, cfg: dict) -> None:
         self.reserve_pct = float(cfg[K.CONF_RESERVE_PCT])
-        self.write_cost = float(cfg[K.CONF_WRITE_COST])
+        self.write_cost = max(0.1, float(cfg[K.CONF_WRITE_COST]))
         self.eco_below = float(cfg[K.CONF_ECO_BELOW])
         self.minimal_below = float(cfg[K.CONF_MINIMAL_BELOW])
+        new_limit = float(cfg[K.CONF_DAILY_LIMIT])
+        if self.remaining is not None:
+            self.limit = max(new_limit, self.remaining)
+        else:
+            self.limit = new_limit
 
     # -- observation ------------------------------------------------------
     def on_remaining(self, value: float, now: datetime) -> None:
@@ -156,11 +161,17 @@ class BudgetManager:
 
     # -- persistence ----------------------------------------------------------
     def dump(self) -> dict:
-        return {"last_reset": self.last_reset.isoformat() if self.last_reset else None,
-                "prev_day_rate": self.prev_day_rate, "limit": self.limit}
+        return {
+            "last_reset": self.last_reset.astimezone(timezone.utc).isoformat() if self.last_reset else None,
+            "prev_day_rate": self.prev_day_rate,
+            "limit": self.limit,
+        }
 
     def load(self, data: dict) -> None:
         if data.get("last_reset"):
-            self.last_reset = datetime.fromisoformat(data["last_reset"])
+            dt = datetime.fromisoformat(data["last_reset"])
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=self.tz or timezone.utc)
+            self.last_reset = dt.astimezone(timezone.utc)
         self.prev_day_rate = float(data.get("prev_day_rate", self.prev_day_rate))
         self.limit = max(self.limit, float(data.get("limit", self.limit)))

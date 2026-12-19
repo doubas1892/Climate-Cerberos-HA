@@ -1,13 +1,19 @@
-"""Climate Cerberos - budget-aware smart wrapper around Daikin climate entities."""
+"""Daikin Autopilot - budget-aware smart wrapper around Daikin climate entities."""
 from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-from .coordinator import SmartCoordinator
+from .coordinator import SmartCoordinator, build_cfg
 
-PLATFORMS = [Platform.CLIMATE, Platform.SENSOR, Platform.SWITCH, Platform.BUTTON, Platform.NUMBER]
+PLATFORMS = [
+    Platform.CLIMATE,
+    Platform.SENSOR,
+    Platform.SWITCH,
+    Platform.BUTTON,
+    Platform.NUMBER,
+]
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -28,4 +34,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def _reload(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    # Live changes (e.g. the base comfort number entities) already updated coordinator.cfg
+    # before persisting the options. Reloading would throw away the runtime state (latches,
+    # expected values, pump-guard fallback...) and cause spurious writes -> skip it.
+    coordinator = getattr(entry, "runtime_data", None)
+    if coordinator is not None and build_cfg(entry) == coordinator.cfg:
+        return
     await hass.config_entries.async_reload(entry.entry_id)

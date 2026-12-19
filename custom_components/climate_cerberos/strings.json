@@ -230,7 +230,7 @@
           "window_close_delay_min": "How long a window must stay closed before normal operation resumes.",
           "window_action": "What the unit does while a window is open: turn off or fan only.",
           "write_hysteresis": "A new setpoint is sent only if it differs from the unit's current one by at least this much. Higher = fewer API writes.",
-          "manual_hold_min": "When someone changes the unit by remote control or app, Climate Cerberos leaves it alone for this long.",
+          "manual_hold_min": "When someone changes the unit by remote control or app, Autopilot leaves it alone for this long.",
           "settle_min": "Changes seen on the unit within this time after our own write are not treated as manual.",
           "min_pump_on_minutes": "Protects the shared outdoor unit from short-cycling: after a start the pump keeps running at least this long. Until then no unit is switched off; the setpoint is moved by the fallback step instead. 0 = off.",
           "pump_idle_before_run_minutes": "The minimum run only starts when the pump has been idle at least this long before starting.",
@@ -238,7 +238,7 @@
           "pump_safe_off_band_c": "How far from the temperature that would restart the pump the room must be before the pump may stop. Closer than this = keep running and repeat the heating / cooling cycle.",
           "pump_fallback_step_c": "While the pump has to keep running, the unit setpoint is lowered (heating) or raised (cooling) by this much so it does not overheat / overcool the room. Sent through the normal write limits and API budget. 0 = only do not switch off."
         },
-        "description": "Observe-only (dry run) is controlled by the 'Observe only' switch on the Climate Cerberos device. It is ON by default."
+        "description": "Observe-only (dry run) is controlled by the 'Observe only' switch on the Daikin Autopilot device. It is ON by default."
       },
       "room_add": {
         "title": "Add room",
