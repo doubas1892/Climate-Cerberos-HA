@@ -1,9 +1,9 @@
-"""Constants for Daikin Autopilot."""
+"""Constants for Climate Cerberos."""
 from __future__ import annotations
 
 from enum import IntEnum
 
-DOMAIN = "daikin_autopilot"
+DOMAIN = "climate_cerberos"
 
 # --- core ---------------------------------------------------------------
 CONF_GATEWAY_ENTITY = "gateway_entity"          # sensor.*_gateway_ratelimit_remaining_day

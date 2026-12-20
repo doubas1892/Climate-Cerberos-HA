@@ -1,5 +1,5 @@
 {
-  "domain": "daikin_autopilot",
+  "domain": "climate_cerberos",
   "name": "Climate Cerberos",
   "codeowners": ["@doubas1892"],
   "config_flow": true,

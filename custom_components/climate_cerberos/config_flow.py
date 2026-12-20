@@ -202,7 +202,7 @@ class DaikinSmartConfigFlow(ConfigFlow, domain=K.DOMAIN):
             return self.async_abort(reason="single_instance_allowed")
         if user_input is not None:
             return self.async_create_entry(
-                title="Daikin Autopilot", data={}, options={**K.DEFAULTS, **user_input, K.CONF_ROOMS: {}}
+                title="Climate Cerberos", data={}, options={**K.DEFAULTS, **user_input, K.CONF_ROOMS: {}}
             )
         return self.async_show_form(step_id="user", data_schema=SECTIONS["core"])
 

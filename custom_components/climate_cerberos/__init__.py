@@ -1,4 +1,4 @@
-"""Daikin Autopilot - budget-aware smart wrapper around Daikin climate entities."""
+"""Climate Cerberos - budget-aware smart wrapper around Daikin climate entities."""
 from __future__ import annotations
 
 from homeassistant.config_entries import ConfigEntry

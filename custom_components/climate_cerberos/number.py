@@ -65,8 +65,8 @@ class BaseComfortTemperatureNumber(CoordinatorEntity[SmartCoordinator], NumberEn
         self._attr_unique_id = f"{eid}_{key}"
         self._attr_device_info = DeviceInfo(
             identifiers={(K.DOMAIN, eid)},
-            name="Daikin Autopilot",
-            manufacturer="Daikin Autopilot",
+            name="Climate Cerberos",
+            manufacturer="Climate Cerberos",
         )
 
     @property

@@ -41,7 +41,7 @@ class ResetManualOffsetButton(CoordinatorEntity[SmartCoordinator], ButtonEntity)
         self._attr_device_info = DeviceInfo(
             identifiers={(K.DOMAIN, f"{eid}_{rid}")},
             name=f"Smart {self._room.name}",
-            manufacturer="Daikin Autopilot",
+            manufacturer="Climate Cerberos",
         )
 
     async def async_press(self) -> None:

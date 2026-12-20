@@ -230,7 +230,7 @@
           "window_close_delay_min": "Jak dlouho musí být okno zavřené, než se obnoví běžný provoz.",
           "window_action": "Co jednotka dělá při otevřeném okně: vypnout, nebo jen ventilátor.",
           "write_hysteresis": "Nová cílová teplota se pošle, jen pokud se od aktuální v jednotce liší alespoň o tolik. Vyšší = méně API zápisů.",
-          "manual_hold_min": "Když někdo změní jednotku dálkovým ovladačem nebo aplikací, Autopilot ji tuto dobu nechá být.",
+          "manual_hold_min": "Když někdo změní jednotku dálkovým ovladačem nebo aplikací, Cerberos ji tuto dobu nechá být.",
           "settle_min": "Změny na jednotce během této doby po našem vlastním zápisu se nepovažují za ruční.",
           "min_pump_on_minutes": "Ochrana sdílené venkovní jednotky před krátkými cykly: po startu čerpadlo běží alespoň tuto dobu. Do té doby se žádná jednotka nevypne, místo toho se posune cílová teplota o krok fallbacku. 0 = vypnuto.",
           "pump_idle_before_run_minutes": "Minimální běh se spustí jen tehdy, když čerpadlo před startem stálo alespoň tuto dobu.",
@@ -238,7 +238,7 @@
           "pump_safe_off_band_c": "Jak daleko od teploty, která by čerpadlo znovu zapnula, musí být místnost, aby se čerpadlo smělo zastavit. Blíž = čerpadlo běží dál a cyklus topení / chlazení se zopakuje.",
           "pump_fallback_step_c": "Dokud musí čerpadlo běžet dál, cílová teplota jednotky se o tolik sníží (topení) nebo zvýší (chlazení), aby místnost nepřetápěla / nepřechlazovala. Posílá se přes běžné limity zápisů a API rozpočet. 0 = jen nevypínat."
         },
-        "description": "Režim „pouze sledovat“ (dry run) se ovládá přepínačem „Pouze sledovat“ na zařízení Daikin Autopilot. Ve výchozím stavu je ZAPNUTÝ."
+        "description": "Režim „pouze sledovat“ (dry run) se ovládá přepínačem „Pouze sledovat“ na zařízení Climate Cerberos. Ve výchozím stavu je ZAPNUTÝ."
       },
       "room_add": {
         "title": "Přidat místnost",
