@@ -93,6 +93,7 @@ class SmartRoomClimate(CoordinatorEntity[SmartCoordinator], ClimateEntity):
             "decision": d.hvac_mode,
             "reasons": d.reasons,
             "bias_trim": round(r.trim, 2),
+            "bias_trim_cool": round(r.trim_cool, 2),
             "unit_setpoint": d.unit_setpoint,
             "season": self.coordinator.season,
             "budget_mode": str(b.mode),

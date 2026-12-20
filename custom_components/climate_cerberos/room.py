@@ -43,7 +43,8 @@ _ABSENT_AFTER_MIN = 15    # presence must be "off" this long before the room cou
 _PRESENT_AFTER_S = 60     # ... and "on" this long before it counts as occupied again
 _SOFT_RAMP_C_PER_H = 1.5  # max speed at which tariff / presence / solar / forecast shifts move the target
 _TRIM_KI = 0.6            # integral gain of the heating bias trim, degC of bias per hour per degC of room error
-_TRIM_MIN, _TRIM_MAX = -1.0, 1.5
+_TRIM_MIN, _TRIM_MAX = -1.0, 1.5              # heating trim range
+_TRIM_COOL_MIN, _TRIM_COOL_MAX = -1.5, 1.0    # cooling trim range (mirror image)
 _TRIM_DEADBAND = 0.1      # room error below this is ignored
 _TRIM_MAX_ERR = 1.0       # larger errors are a transient (cold start, target jump): the proportional part handles it
 _TRIM_SOLAR_FREEZE_MIN = 30  # ... and while the sun heats the room (the solar offset is on/off, the real gain is not) + this long after
@@ -147,6 +148,7 @@ class RoomController:
         self._soft_ts: datetime | None = None
         self._dyn: dict[str, tuple[float, datetime]] = {}  # low-passed room-error bias, per target kind
         self.trim = 0.0  # slow integral of the room error: removes the steady-state offset of the proportional bias
+        self.trim_cool = 0.0  # the same for cooling (kept separately: summer and winter need different corrections)
         self._trim_ts: datetime | None = None
         self._trim_tgt: tuple[float, datetime] | None = None  # (target, when it last moved)
         self._trim_sun: datetime | None = None  # last time solar gain was active
@@ -272,9 +274,13 @@ class RoomController:
         return self._pres_stable
 
     def update_trim(
-        self, now_utc: datetime, target: float, room_temp: float | None, active: bool, solar: bool = False
+        self, now_utc: datetime, target: float, room_temp: float | None, active: bool, solar: bool = False,
+        cool: bool = False,
     ) -> None:
-        """Integral part of the heating bias.
+        """Integral part of the unit setpoint bias (heating: `trim`, cooling: `trim_cool`).
+
+        Same formula for both: err = target - room. Heating: room too cold -> err > 0 -> setpoint goes up.
+        Cooling: room too warm -> err < 0 -> setpoint goes down (more cooling). Each season keeps its own value.
 
         The proportional bias alone always leaves the room below the target (base offset - cold/solar parts
         are only partly compensated by the room error), e.g. 0.3-0.5 degC under comfort for hours. This slowly
@@ -297,7 +303,10 @@ class RoomController:
             or abs(err) < _TRIM_DEADBAND
         ):
             return
-        self.trim = max(_TRIM_MIN, min(_TRIM_MAX, self.trim + _TRIM_KI * err * dt_h))
+        if cool:
+            self.trim_cool = max(_TRIM_COOL_MIN, min(_TRIM_COOL_MAX, self.trim_cool + _TRIM_KI * err * dt_h))
+        else:
+            self.trim = max(_TRIM_MIN, min(_TRIM_MAX, self.trim + _TRIM_KI * err * dt_h))
 
     def _smooth_dyn(self, key: str, raw: float) -> float:
         """First-order low-pass of the room-error bias: room noise must not move the unit setpoint."""
@@ -962,11 +971,16 @@ class RoomController:
                 res.core, temp, outdoor_temp, c.cloudiness, c.sun_elevation, lo, hi, step, "core"
             )
         else:
-            bias = self.bias(hass, c, res.setpoint)
+            self.update_trim(
+                now_utc, res.setpoint, temp, not self.window_blocked,
+                is_solar_gain_active(self.conf, c.cloudiness, c.sun_elevation), cool=True,
+            )
+            bias = max(-3.5, min(3.5, self.bias(hass, c, res.setpoint) + self.trim_cool))
             unit_sp = max(lo, min(hi, round((res.setpoint + bias) / step) * step))
             core_unit_sp = max(lo, min(hi, round((res.core + bias) / step) * step))
 
-        reasons = res.reasons + [f"bias {bias:+.1f}" + (f" (trim {self.trim:+.1f})" if abs(self.trim) >= 0.05 else "")]
+        trim = self.trim if season == K.SEASON_HEAT else self.trim_cool
+        reasons = res.reasons + [f"bias {bias:+.1f}" + (f" (trim {trim:+.1f})" if abs(trim) >= 0.05 else "")]
         shift = self._pump_fallback_shift(c, now_utc, season, temp, res.setpoint)
         if shift:  # minimum pump run + target reached: move the unit setpoint away, keep the pump running
             unit_sp = self._clamp_sp(unit_sp + shift, lo, hi, step)
@@ -1172,6 +1186,7 @@ class RoomController:
             "night_off": self.night_off,
             "lift_base": dict(self._lift_base),
             "trim": round(self.trim, 3),
+            "trim_cool": round(self.trim_cool, 3),
             "room_hist": [[_as_utc(t).isoformat(), v] for t, v in list(self._room_hist)[-60:]],
             "learner": self.learner.state.to_dict(),
         }
@@ -1201,6 +1216,8 @@ class RoomController:
                     self._zz_feed(val, ts)
         if _num(d.get("trim")) is not None:
             self.trim = max(_TRIM_MIN, min(_TRIM_MAX, float(d["trim"])))
+        if _num(d.get("trim_cool")) is not None:
+            self.trim_cool = max(_TRIM_COOL_MIN, min(_TRIM_COOL_MAX, float(d["trim_cool"])))
         if isinstance(d.get("lift_base"), dict):
             self._lift_base = {k: float(v) for k, v in d["lift_base"].items() if k in _LIFT_DEFAULT and _num(v) is not None}
         if d.get("last_write"):
